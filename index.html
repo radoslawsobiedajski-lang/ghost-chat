@@ -1,0 +1,322 @@
+
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#090909">
+<title>GHOST CHAT — Private Messenger</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+:root{--bg:#090909;--panel:#171717;--gold:#d7b66d;--white:#f4f1e8;--muted:#999}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--white);font-family:Arial,sans-serif;min-height:100vh}
+header{padding:22px 20px;border-bottom:1px solid #292929;display:flex;justify-content:space-between;align-items:center}
+.logo{font-size:24px;font-weight:900;letter-spacing:3px}
+.gold{color:var(--gold)}
+main{max-width:650px;margin:35px auto;padding:20px}
+h1{font-size:28px}
+.subtitle{color:var(--gold);letter-spacing:3px;font-size:10px}
+input,button{width:100%;padding:15px;border-radius:10px;font-size:15px}
+input{background:var(--panel);border:1px solid #333;color:white;margin:7px 0}
+button{background:var(--gold);border:0;color:#111;font-weight:bold;cursor:pointer;margin:7px 0}
+button.secondary{background:transparent;color:var(--gold);border:1px solid var(--gold)}
+button:disabled{opacity:.5}
+.card{background:var(--panel);padding:20px;border:1px solid #292929;border-radius:16px;margin:15px 0}
+.small{font-size:12px;color:var(--muted);line-height:1.6}
+.status{font-size:12px;color:var(--gold);margin:12px 0}
+#chat{height:42vh;overflow-y:auto;padding:12px;background:#101010;border-radius:12px}
+.bubble{max-width:85%;padding:12px;margin:9px 0;border-radius:13px;background:#222;overflow-wrap:anywhere}
+.mine{margin-left:auto;background:#443820}
+.time{font-size:10px;color:#c4b58f;margin-top:6px}
+.row{display:flex;gap:8px;align-items:center}
+.row input{flex:1;min-width:0}
+.row button{width:auto;padding:15px}
+.hidden{display:none!important}
+footer{text-align:center;color:#777;font-size:10px;padding:20px}
+</style>
+</head>
+<body>
+<header>
+ <div>
+  <div class="logo">GHOST <span class="gold">CHAT</span></div>
+  <div class="subtitle">PRIVATE MESSENGER</div>
+ </div>
+ <button id="logout" class="secondary hidden" style="width:auto">WYLOGUJ</button>
+</header>
+
+<main>
+ <section id="auth" class="card">
+  <h1>Twoja prywatna przestrzeń.</h1>
+  <p class="small">Rozmawiaj prywatnie. Wiadomości odbiorcy znikają po odczytaniu.</p>
+  <input id="email" type="email" placeholder="Adres e-mail" autocomplete="email">
+  <input id="password" type="password" placeholder="Hasło" autocomplete="current-password">
+  <button id="login">ZALOGUJ SIĘ</button>
+  <button id="register" class="secondary">UTWÓRZ KONTO</button>
+  <div id="authStatus" class="status"></div>
+ </section>
+
+ <section id="app" class="hidden">
+  <div class="card">
+   <div class="subtitle">TWÓJ PROFIL</div>
+   <input id="username" placeholder="Twoja nazwa użytkownika">
+   <button id="saveProfile">ZAPISZ PROFIL</button>
+   <div class="small">Podaj znajomemu swoją nazwę użytkownika.</div>
+  </div>
+
+  <div class="card">
+   <div class="subtitle">PRYWATNA ROZMOWA</div>
+   <input id="contact" placeholder="Nazwa użytkownika odbiorcy">
+   <button id="openChat" class="secondary">OTWÓRZ ROZMOWĘ</button>
+   <div id="chatStatus" class="status">Wybierz kontakt.</div>
+   <div id="chat"></div>
+   <div class="row">
+    <input id="message" placeholder="Napisz wiadomość..." maxlength="3000">
+    <button id="send">➤</button>
+   </div>
+  </div>
+  <p class="small">Wiadomości są szyfrowane przed wysłaniem. Wiadomości odebrane są usuwane z serwera po odczytaniu. Nie chroni to przed kopiowaniem treści, zrzutami ekranu ani powiadomieniami.</p>
+ </section>
+</main>
+
+<footer>GHOST CHAT · YOUR CONVERSATIONS. YOUR PRIVACY.</footer>
+
+<script>
+"use strict";
+
+/* GHOST CHAT — Supabase public configuration */
+const SUPABASE_URL = "https://kjcbmgmcyfwlafdvcvgu.supabase.co";
+const SUPABASE_KEY = "sb_publishable_Z-UNHbnOo069XI9cDZXSFw_QtMXmZGq";
+
+const db = window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+
+let user = null;
+let keys = null;
+let partner = null;
+let refreshChannel = null;
+let visibleMessages = [];
+let expiryTimers = [];
+
+function status(id,text){$(id).textContent=text}
+
+function b64(buffer){
+ return btoa(String.fromCharCode(...new Uint8Array(buffer)));
+}
+function un64(value){
+ return Uint8Array.from(atob(value),c=>c.charCodeAt(0));
+}
+
+async function createKeys(){
+ const saved=localStorage.getItem("ghost_ecdh_keys");
+ if(saved){
+  const data=JSON.parse(saved);
+  const privateKey=await crypto.subtle.importKey(
+   "jwk",data.privateKey,{name:"ECDH",namedCurve:"P-256"},true,["deriveKey"]
+  );
+  const publicKey=await crypto.subtle.importKey(
+   "jwk",data.publicKey,{name:"ECDH",namedCurve:"P-256"},true,[]
+  );
+  return {privateKey,publicKey,publicJwk:data.publicKey};
+ }
+ const pair=await crypto.subtle.generateKey(
+  {name:"ECDH",namedCurve:"P-256"},true,["deriveKey"]
+ );
+ const privateKey=await crypto.subtle.exportKey("jwk",pair.privateKey);
+ const publicJwk=await crypto.subtle.exportKey("jwk",pair.publicKey);
+ localStorage.setItem("ghost_ecdh_keys",JSON.stringify({privateKey,publicKey:publicJwk}));
+ return {...pair,publicJwk};
+}
+
+async function importPublic(jwk){
+ return crypto.subtle.importKey(
+  "jwk",jwk,{name:"ECDH",namedCurve:"P-256"},true,[]
+ );
+}
+
+async function sharedKey(publicJwk,privateKey){
+ const pub=await importPublic(publicJwk);
+ return crypto.subtle.deriveKey(
+  {name:"ECDH",public:pub},privateKey,
+  {name:"AES-GCM",length:256},false,["encrypt","decrypt"]
+ );
+}
+
+async function encrypt(text,publicJwk,privateKey){
+ const key=await sharedKey(publicJwk,privateKey);
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const data=new TextEncoder().encode(text);
+ const encrypted=await crypto.subtle.encrypt(
+  {name:"AES-GCM",iv},key,data
+ );
+ return {nonce:b64(iv),body:b64(encrypted)};
+}
+
+async function decrypt(body,nonce,publicJwk,privateKey){
+ const key=await sharedKey(publicJwk,privateKey);
+ const plain=await crypto.subtle.decrypt(
+  {name:"AES-GCM",iv:un64(nonce)},key,un64(body)
+ );
+ return new TextDecoder().decode(plain);
+}
+
+async function loadIdentity(){
+ keys=await createKeys();
+}
+
+async function saveProfile(){
+ const name=$("username").value.trim().toLowerCase();
+ if(!/^[a-z0-9_]{3,24}$/.test(name)){
+  return alert("Nazwa: 3–24 znaki, małe litery, cyfry lub _");
+ }
+ const {error}=await db.from("profiles").upsert({
+  id:user.id,username:name,public_key:JSON.stringify(keys.publicJwk)
+ });
+ if(error) return alert(error.message);
+ status("chatStatus","Profil zapisany: @"+name);
+}
+
+async function openConversation(){
+ const name=$("contact").value.trim().toLowerCase();
+ if(!name) return;
+ const {data,error}=await db.from("profiles")
+  .select("id,username,public_key").eq("username",name).maybeSingle();
+ if(error||!data) return status("chatStatus","Nie znaleziono użytkownika.");
+ if(data.id===user.id) return status("chatStatus","Nie możesz rozmawiać ze sobą.");
+ partner=data;
+ status("chatStatus","Rozmowa z @"+data.username);
+ await loadMessages();
+ if(refreshChannel) await db.removeChannel(refreshChannel);
+ refreshChannel=db.channel("ghost-"+user.id)
+  .on("postgres_changes",{event:"*",schema:"public",table:"messages"},()=>{
+   if(partner) loadMessages();
+  }).subscribe();
+}
+
+function showMessage(row,text){
+ const node=document.createElement("div");
+ node.className="bubble "+(row.sender_id===user.id?"mine":"");
+ const body=document.createElement("div");
+ body.textContent=text;
+ const time=document.createElement("div");
+ time.className="time";
+ time.textContent=new Date(row.created_at).toLocaleTimeString([],{
+  hour:"2-digit",minute:"2-digit"
+ });
+ node.append(body,time);
+ $("chat").appendChild(node);
+ $("chat").scrollTop=$("chat").scrollHeight;
+}
+
+async function loadMessages(){
+ if(!partner||!keys)return;
+ const {data,error}=await db.from("messages").select("*")
+  .or("and(sender_id.eq."+user.id+",recipient_id.eq."+partner.id+"),and(sender_id.eq."+partner.id+",recipient_id.eq."+user.id+")")
+  .order("created_at",{ascending:true});
+ if(error){status("chatStatus",error.message);return;}
+ $("chat").replaceChildren();
+ expiryTimers.forEach(clearTimeout);
+ expiryTimers=[];
+ visibleMessages=[];
+ for(const row of data||[]){
+  try{
+   const outgoing=row.sender_id===user.id;
+   const body=outgoing?row.sender_copy:row.recipient_copy;
+   const nonce=outgoing?row.sender_nonce:row.nonce;
+   const pub=outgoing?keys.publicJwk:JSON.parse(partner.public_key);
+   const plain=await decrypt(body,nonce,pub,keys.privateKey);
+   showMessage(row,plain);
+   if(!outgoing){
+    // The recipient gets one display, then the server copy is deleted.
+    const timer=setTimeout(async()=>{
+     await db.from("messages").delete().eq("id",row.id);
+     const bubble=$("chat").children;
+     for(const el of bubble){
+      if(el.dataset.messageId===row.id)el.remove();
+     }
+    },5000);
+    expiryTimers.push(timer);
+   }
+  }catch(e){
+   console.error("Message decryption failed",e);
+  }
+ }
+ status("chatStatus","Szyfrowanie aktywne · "+partner.username);
+}
+
+async function sendMessage(){
+ const text=$("message").value.trim();
+ if(!text||!partner||!user)return;
+ $("send").disabled=true;
+ try{
+  const recipient=await encrypt(text,JSON.parse(partner.public_key),keys.privateKey);
+  const sender=await encrypt(text,keys.publicJwk,keys.privateKey);
+  const {error}=await db.from("messages").insert({
+   sender_id:user.id,
+   recipient_id:partner.id,
+   nonce:recipient.nonce,
+   recipient_copy:recipient.body,
+   sender_nonce:sender.nonce,
+   sender_copy:sender.body
+  });
+  if(error)throw error;
+  $("message").value="";
+  await loadMessages();
+ }catch(e){alert("Nie wysłano: "+e.message);}
+ $("send").disabled=false;
+}
+
+async function enterApp(session){
+ user=session.user;
+ $("auth").classList.add("hidden");
+ $("app").classList.remove("hidden");
+ $("logout").classList.remove("hidden");
+ try{
+  await loadIdentity();
+  const {data}=await db.from("profiles").select("username")
+   .eq("id",user.id).maybeSingle();
+  if(data)$("username").value=data.username;
+ }catch(e){alert("Błąd konfiguracji: "+e.message);}
+}
+
+$("register").onclick=async()=>{
+ const email=$("email").value.trim();
+ const password=$("password").value;
+ if(!email||password.length<8)return status("authStatus","Podaj e-mail i hasło (min. 8 znaków).");
+ status("authStatus","Tworzenie konta...");
+ const {data,error}=await db.auth.signUp({email,password});
+ if(error)return status("authStatus",error.message);
+ if(data.session)await enterApp(data.session);
+ else status("authStatus","Sprawdź pocztę i potwierdź adres e-mail, jeśli wymagane.");
+};
+
+$("login").onclick=async()=>{
+ const email=$("email").value.trim();
+ const password=$("password").value;
+ status("authStatus","Logowanie...");
+ const {data,error}=await db.auth.signInWithPassword({email,password});
+ if(error)return status("authStatus",error.message);
+ await enterApp(data.session);
+};
+
+$("logout").onclick=async()=>{
+ if(refreshChannel)await db.removeChannel(refreshChannel);
+ expiryTimers.forEach(clearTimeout);
+ await db.auth.signOut();
+ location.reload();
+};
+
+$("saveProfile").onclick=saveProfile;
+$("openChat").onclick=openConversation;
+$("send").onclick=sendMessage;
+$("message").addEventListener("keydown",e=>{
+ if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendMessage();}
+});
+
+(async()=>{
+ const {data}=await db.auth.getSession();
+ if(data.session)await enterApp(data.session);
+})();
+</script>
+</body>
+</html>
